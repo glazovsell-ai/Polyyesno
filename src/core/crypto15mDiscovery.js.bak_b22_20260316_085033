@@ -1,0 +1,350 @@
+const BASE = 'https://clob.polymarket.com';
+const GAMMA = 'https://gamma-api.polymarket.com';
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchJson(url, { timeoutMs = 5000, retries = 0 } = {}) {
+  let lastErr;
+  for (let i = 0; i <= retries; i += 1) {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(new Error('timeout')), timeoutMs);
+    try {
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: { accept: 'application/json' },
+        signal: ac.signal,
+      });
+      if (!res.ok) {
+        const body = await res.text().catch(() => '');
+        throw new Error(`HTTP ${res.status} ${res.statusText} ${body}`.trim());
+      }
+      return await res.json();
+    } catch (err) {
+      lastErr = err;
+      if (i < retries) await sleep(150);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastErr;
+}
+
+function toNum(value, fallback = 0) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function parseClobTokenIds(raw) {
+  if (Array.isArray(raw)) return raw.map((v) => String(v));
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.map((v) => String(v)) : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function detectCryptoAsset(text) {
+  const normalized = String(text || '').toLowerCase();
+  if (normalized.includes('bitcoin') || /\bbtc\b/.test(normalized)) return 'BTC';
+  if (normalized.includes('ethereum') || /\beth\b/.test(normalized)) return 'ETH';
+  return null;
+}
+
+function looksLikePriceBinary(text) {
+  const normalized = String(text || '').toLowerCase();
+  return [
+    'greater than',
+    'less than',
+    'above',
+    'below',
+    'higher than',
+    'lower than',
+    'up or down',
+    'up-or-down',
+  ].some((token) => normalized.includes(token));
+}
+
+function minutesUntil(dateLike) {
+  if (!dateLike) return null;
+  const ts = Date.parse(dateLike);
+  if (!Number.isFinite(ts)) return null;
+  return (ts - Date.now()) / 60000;
+}
+
+function isShortCryptoWindow(market, name) {
+  const asset = detectCryptoAsset(name);
+  if (!asset) return false;
+  if (!looksLikePriceBinary(name)) return false;
+
+  const startMins = minutesUntil(market?.startDate ?? market?.start_date);
+  const endMins = minutesUntil(market?.endDate ?? market?.end_date);
+
+  if (startMins != null && startMins > 720) return false;
+  if (endMins != null) {
+    if (endMins < -3) return false;
+    if (endMins > 720) return false;
+    return true;
+  }
+
+  const normalized = String(name || '').toLowerCase();
+  return ['15m', '15 min', '15-minute', '15 minute', 'up or down'].some((token) => normalized.includes(token));
+}
+
+function normalizeMarket(market, idx = 0) {
+  const name = String(market?.question || market?.title || market?.slug || '')
+    .slice(0, 180)
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!name) return { ok: false, reason: 'no_title' };
+  if (market?.enableOrderBook === false) return { ok: false, reason: 'disabled_ob', name };
+  if (!isShortCryptoWindow(market, name)) return { ok: false, reason: 'not_short_crypto', name };
+
+  const tokens = parseClobTokenIds(market?.clobTokenIds);
+  if (!Array.isArray(tokens) || tokens.length !== 2 || !tokens[0] || !tokens[1]) {
+    return { ok: false, reason: 'bad_clob_ids', name };
+  }
+
+  const asset = detectCryptoAsset(name) || 'CRYPTO';
+  const liquidity = toNum(market?.liquidityClob ?? market?.liquidity, 0);
+  const volume = toNum(market?.volume24hr ?? market?.volume24h ?? market?.volume, 0);
+  const minsLeftRaw = minutesUntil(market?.endDate ?? market?.end_date);
+  const minsLeft = minsLeftRaw == null ? null : Math.max(0, minsLeftRaw);
+  const startMinsRaw = minutesUntil(market?.startDate ?? market?.start_date);
+  const startMins = startMinsRaw == null ? null : Math.max(0, startMinsRaw);
+  const startBoost = startMins == null ? 0 : Math.max(0, 180 - startMins) * 40;
+  const urgencyBoost = minsLeft == null ? 0 : Math.max(0, 90 - minsLeft) * 120;
+
+  return {
+    ok: true,
+    market: {
+      name,
+      yes_token_id: tokens[0],
+      no_token_id: tokens[1],
+      enabled: true,
+      source: 'auto',
+      strategy: 'crypto15m',
+      auto_rank: idx + 1,
+      fee_exponent: null,
+      liquidity_clob: liquidity,
+      volume_hint: volume,
+      priority_hint: liquidity + volume * 0.08 + urgencyBoost + startBoost,
+      gamma_id: market?.id ?? null,
+      category: market?.category ?? null,
+      asset,
+      end_date: market?.endDate ?? market?.end_date ?? null,
+      start_date: market?.startDate ?? market?.start_date ?? null,
+      mins_left_hint: minsLeft,
+      start_mins_hint: startMins,
+      enable_order_book: market?.enableOrderBook !== false,
+    },
+  };
+}
+
+function countLevels(side) {
+  return Array.isArray(side) ? side.length : 0;
+}
+
+function hasAnyDepth(book) {
+  return countLevels(book?.asks) + countLevels(book?.bids) > 0;
+}
+
+async function getBook(tokenId) {
+  return fetchJson(`${BASE}/book?token_id=${encodeURIComponent(tokenId)}`, {
+    timeoutMs: 2500,
+    retries: 0,
+  });
+}
+
+function classifyBookError(error) {
+  const message = String(error?.message || error || '').toLowerCase();
+  if (message.includes('http 404')) return 'http_404';
+  if (message.includes('timeout')) return 'timeout';
+  return 'book_error';
+}
+
+async function validateMarketBooks(market) {
+  try {
+    const [yesBook, noBook] = await Promise.all([
+      getBook(market.yes_token_id),
+      getBook(market.no_token_id),
+    ]);
+
+    const yesAskCount = countLevels(yesBook?.asks);
+    const yesBidCount = countLevels(yesBook?.bids);
+    const noAskCount = countLevels(noBook?.asks);
+    const noBidCount = countLevels(noBook?.bids);
+
+    if (!hasAnyDepth(yesBook)) {
+      return { ok: false, reason: 'empty_yes_book', yesAskCount, yesBidCount, noAskCount, noBidCount };
+    }
+    if (!hasAnyDepth(noBook)) {
+      return { ok: false, reason: 'empty_no_book', yesAskCount, yesBidCount, noAskCount, noBidCount };
+    }
+
+    return { ok: true, yesAskCount, yesBidCount, noAskCount, noBidCount };
+  } catch (error) {
+    return { ok: false, reason: classifyBookError(error), detail: String(error?.message || error || '') };
+  }
+}
+
+async function queryGammaMarkets(url) {
+  try {
+    const data = await fetchJson(url, { timeoutMs: 9000, retries: 2 });
+    return Array.isArray(data) ? data : (data?.markets ?? []);
+  } catch {
+    return [];
+  }
+}
+
+function pushReject(rejects, entry, maxSamples) {
+  if (rejects.length >= maxSamples) return;
+  rejects.push(entry);
+}
+
+function bump(stats, key, value = 1) {
+  stats[key] = (stats[key] || 0) + value;
+}
+
+async function discoverCrypto15mWatchlist({
+  limit = 72,
+  includeDiagnostics = false,
+  maxRejectSamples = 32,
+} = {}) {
+  const safeLimit = Math.max(12, Math.min(144, Number(limit) || 72));
+  const stats = {
+    gamma_batches: 0,
+    gamma_raw: 0,
+    gamma_unique: 0,
+    normalized_ok: 0,
+    inspected: 0,
+    accepted: 0,
+  };
+  const rejects = [];
+  const urls = [
+    `${GAMMA}/markets?active=true&closed=false&limit=1000&order=endDate&ascending=true`,
+    `${GAMMA}/markets?active=true&closed=false&limit=1000&order=startDate&ascending=true`,
+    `${GAMMA}/markets?active=true&closed=false&limit=1000&order=liquidityClob&ascending=false`,
+  ];
+
+  const batches = await Promise.all(urls.map((url) => queryGammaMarkets(url)));
+  stats.gamma_batches = batches.length;
+  stats.gamma_raw = batches.reduce((sum, batch) => sum + batch.length, 0);
+
+  const seen = new Set();
+  const raw = [];
+  for (const batch of batches) {
+    for (const market of batch) {
+      const key = String(market?.id ?? '') || `${market?.question ?? market?.title ?? market?.slug ?? ''}|${market?.clobTokenIds ?? ''}`;
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      raw.push(market);
+    }
+  }
+  stats.gamma_unique = raw.length;
+
+  const normalized = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const result = normalizeMarket(raw[i], i);
+    if (!result.ok) {
+      bump(stats, `reject_${result.reason}`);
+      pushReject(rejects, {
+        stage: 'normalize',
+        reason: result.reason,
+        name: result.name || String(raw[i]?.question || raw[i]?.title || raw[i]?.slug || '').slice(0, 180),
+        gamma_id: raw[i]?.id ?? null,
+      }, maxRejectSamples);
+      continue;
+    }
+    normalized.push(result.market);
+  }
+  stats.normalized_ok = normalized.length;
+
+  normalized.sort((a, b) => {
+    const aStart = Number.isFinite(a.start_mins_hint) ? a.start_mins_hint : Number.MAX_SAFE_INTEGER;
+    const bStart = Number.isFinite(b.start_mins_hint) ? b.start_mins_hint : Number.MAX_SAFE_INTEGER;
+    if (aStart !== bStart) return aStart - bStart;
+    const aEnd = Number.isFinite(a.mins_left_hint) ? a.mins_left_hint : Number.MAX_SAFE_INTEGER;
+    const bEnd = Number.isFinite(b.mins_left_hint) ? b.mins_left_hint : Number.MAX_SAFE_INTEGER;
+    if (aEnd !== bEnd) return aEnd - bEnd;
+    return (b.priority_hint || 0) - (a.priority_hint || 0);
+  });
+
+  const accepted = [];
+  const selectedByName = new Set();
+  const inspectCap = Math.min(normalized.length, Math.max(safeLimit * 6, 144));
+  const candidates = normalized.slice(0, inspectCap);
+  const batchSize = 6;
+
+  for (let i = 0; i < candidates.length && accepted.length < safeLimit; i += batchSize) {
+    const batch = candidates.slice(i, i + batchSize);
+    const checks = await Promise.all(batch.map((market) => validateMarketBooks(market)));
+    stats.inspected += batch.length;
+
+    for (let j = 0; j < batch.length && accepted.length < safeLimit; j += 1) {
+      const market = batch[j];
+      const check = checks[j] || { ok: false, reason: 'unknown' };
+      const dedupeKey = `${market.name}|${market.yes_token_id}|${market.no_token_id}`;
+
+      if (selectedByName.has(dedupeKey)) {
+        bump(stats, 'reject_duplicate_market');
+        pushReject(rejects, {
+          stage: 'select',
+          reason: 'duplicate_market',
+          name: market.name,
+          gamma_id: market.gamma_id,
+        }, maxRejectSamples);
+        continue;
+      }
+
+      if (!check.ok) {
+        bump(stats, `reject_${check.reason || 'book_invalid'}`);
+        pushReject(rejects, {
+          stage: 'validate',
+          reason: check.reason || 'book_invalid',
+          detail: check.detail || null,
+          name: market.name,
+          gamma_id: market.gamma_id,
+          yes_token_id: market.yes_token_id,
+          no_token_id: market.no_token_id,
+        }, maxRejectSamples);
+        continue;
+      }
+
+      selectedByName.add(dedupeKey);
+      accepted.push({
+        ...market,
+        auto_rank: accepted.length + 1,
+        book_validated: true,
+        validated_at: new Date().toISOString(),
+        yes_ask_count: check.yesAskCount || 0,
+        yes_bid_count: check.yesBidCount || 0,
+        no_ask_count: check.noAskCount || 0,
+        no_bid_count: check.noBidCount || 0,
+        live_score: (check.yesAskCount || 0) + (check.yesBidCount || 0) + (check.noAskCount || 0) + (check.noBidCount || 0),
+      });
+    }
+  }
+
+  accepted.sort((a, b) => {
+    if ((b.live_score || 0) !== (a.live_score || 0)) return (b.live_score || 0) - (a.live_score || 0);
+    return (b.priority_hint || 0) - (a.priority_hint || 0);
+  });
+
+  stats.accepted = accepted.length;
+
+  if (includeDiagnostics) {
+    return { items: accepted.slice(0, safeLimit), stats, rejects };
+  }
+  return accepted.slice(0, safeLimit);
+}
+
+module.exports = {
+  discoverCrypto15mWatchlist,
+};

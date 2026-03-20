@@ -1,0 +1,238 @@
+const { scanMarket } = require("../core/scan");
+const api = require("../core/polymarket");
+
+function pickEnabledMarkets(all) {
+  return (Array.isArray(all) ? all : []).filter((m) => m && m.enabled !== false);
+}
+
+function makeRollingAvg(n) {
+  const buf = [];
+  return function push(val) {
+    buf.push(val);
+    if (buf.length > n) buf.shift();
+    return buf.reduce((a, b) => a + b, 0) / buf.length;
+  };
+}
+
+const MAX_404S = 3;
+
+function createScanWorker({ store, log, bot }) {
+  const feeCache = new Map();
+  const errorCounts = new Map();
+  let timer = null;
+  let lastAt = 0;
+  let lastSoftNotifyTs = 0;
+  const pushAvgLatency = makeRollingAvg(20);
+
+  function getSettings() {
+    const s = store.get("settings", {});
+    const legacyMin = Number(s.testSignalMinEdge);
+    const legacyEnabled = s.testNotifySignals;
+    const legacyCooldown = Number(s.testNotifyCooldownMs);
+    return {
+      minEdge: Number.isFinite(Number(s.minEdge)) ? Number(s.minEdge) : 0.003,
+      slippageBuffer: Number.isFinite(Number(s.slippageBuffer)) ? Number(s.slippageBuffer) : 0.002,
+      feeBuffer: Number.isFinite(Number(s.feeBuffer)) ? Number(s.feeBuffer) : 0,
+      scanIntervalMs: Number.isFinite(Number(s.scanIntervalMs)) ? Number(s.scanIntervalMs) : 1200,
+      feeExponentDefault: Number.isFinite(Number(s.feeExponentDefault)) ? Number(s.feeExponentDefault) : 2,
+      notifySignals: s.notifySignals == null ? true : !!s.notifySignals,
+      softNotifySignals:
+        s.softNotifySignals == null
+          ? (legacyEnabled == null ? true : !!legacyEnabled)
+          : !!s.softNotifySignals,
+      softSignalMinEdge: Number.isFinite(Number(s.softSignalMinEdge))
+        ? Number(s.softSignalMinEdge)
+        : (Number.isFinite(legacyMin) ? legacyMin : -1.05),
+      softNotifyCooldownMs: Number.isFinite(Number(s.softNotifyCooldownMs))
+        ? Number(s.softNotifyCooldownMs)
+        : (Number.isFinite(legacyCooldown) ? legacyCooldown : 300000),
+    };
+  }
+
+  function shouldRun() {
+    const run = store.get("run", { enabled: false, mode: "scan" });
+    return !!run.enabled && (run.mode || "scan") === "scan";
+  }
+
+  function is404(errMsg) {
+    return typeof errMsg === "string" && errMsg.includes("404");
+  }
+
+  function autoDisableMarket(tokenId, name) {
+    store.patch("markets", (prev) => {
+      const arr = Array.isArray(prev) ? prev : [];
+      return arr.map((m) => (m.yes_token_id === tokenId ? { ...m, enabled: false } : m));
+    });
+    log.warn(`auto-disabled market (404x${MAX_404S}): ${name}`);
+  }
+
+  async function sendSoftNotification(meta, sig, settings) {
+    if (!bot || !meta.lastChatId) return null;
+    const gap = Number(settings.minEdge) - Number(sig.netEdge);
+    const text =
+      `🟡 SOFT SIGNAL\n` +
+      `${sig.market}\n` +
+      `YES ask=${sig.yesAsk.toFixed(4)}  NO ask=${sig.noAsk.toFixed(4)}\n` +
+      `sum=${sig.sumAsk.toFixed(4)}  net=${sig.netEdge.toFixed(6)}\n` +
+      `до real-порога: ${gap.toFixed(6)}\n` +
+      `reason=soft threshold\n` +
+      `Это мягкий сигнал для проверки сканера, не реальный вход.`;
+    try {
+      await bot.sendMessage(meta.lastChatId, text);
+    } catch (_) {
+      return null;
+    }
+    return null;
+  }
+
+  async function scanTick() {
+    const nowMs = Date.now();
+    const once = store.get("scanOnce", null);
+    const doOnce = once && Number.isFinite(Number(once)) && nowMs - Number(once) < 30000;
+    if (doOnce) store.del("scanOnce");
+    if (!doOnce && !shouldRun()) return;
+
+    const settings = getSettings();
+    const intervalMs = Math.max(250, Math.min(60000, settings.scanIntervalMs));
+    if (!doOnce && nowMs - lastAt < intervalMs) return;
+    lastAt = nowMs;
+
+    const marketsAll = store.get("markets", []);
+    const markets = pickEnabledMarkets(marketsAll);
+    const marketsCount = markets.length;
+    if (!marketsCount) {
+      store.set("scan", {
+        ...(store.get("scan", {})),
+        lastTs: nowMs,
+        marketsCount: 0,
+        lastReason: "no markets",
+      });
+      return;
+    }
+
+    const cursor = Number(store.get("scanCursor", 0)) || 0;
+    const idx = cursor % markets.length;
+    store.set("scanCursor", (cursor + 1) % 1000000);
+    const m = markets[idx];
+    const t0 = Date.now();
+
+    try {
+      const r = await scanMarket({ api, feeCache, market: m, settings, nowMs });
+      const latencyMs = Date.now() - t0;
+      const avgLatencyMs = Math.round(pushAvgLatency(latencyMs));
+
+      errorCounts.delete(m.yes_token_id);
+
+      const reason = !r.ok
+        ? (r.reason || "scan error")
+        : r.pass
+          ? "signal"
+          : `no edge (net=${Number(r.netEdge).toFixed(5)})`;
+
+      store.set("scan", {
+        lastTs: nowMs,
+        lastOkTs: nowMs,
+        lastMarket: m.name,
+        marketsCount,
+        lastLatencyMs: latencyMs,
+        avgLatencyMs,
+        lastIntervalMs: intervalMs,
+        lastReason: reason,
+        lastNetEdge: r.ok ? r.netEdge : null,
+        lastErr: null,
+        last: r,
+      });
+
+      if (r.ok) {
+        const sig = {
+          ts: nowMs,
+          market: r.marketName,
+          yesAsk: r.yes.ask,
+          noAsk: r.no.ask,
+          sumAsk: r.sumAsk,
+          grossEdge: r.grossEdge,
+          feeUsdc: r.feeUsdc,
+          buffersUsdc: r.buffersUsdc,
+          netEdge: r.netEdge,
+          minSize: r.minSize,
+          yesFeeBps: r.yes.fee_bps,
+          noFeeBps: r.no.fee_bps,
+          feeExponent: r.feeExponent,
+        };
+        const meta = store.get("meta", {});
+
+        if (r.pass) {
+          store.patch("signals", (prev) => {
+            const arr = Array.isArray(prev) ? prev : [];
+            return [{ ...sig, test: false, soft: false }, ...arr].slice(0, 50);
+          });
+          if (settings.notifySignals && bot && meta.lastChatId) {
+            const t =
+              `🟢 REAL SIGNAL: ${sig.market}\n` +
+              `YES ask=${sig.yesAsk.toFixed(4)}  NO ask=${sig.noAsk.toFixed(4)}\n` +
+              `sum=${sig.sumAsk.toFixed(4)}  net=${sig.netEdge.toFixed(6)}\n` +
+              `fee=${sig.feeUsdc.toFixed(6)}  minSize≈${sig.minSize.toFixed(2)}`;
+            bot.sendMessage(meta.lastChatId, t).catch(() => null);
+          }
+        } else if (
+          settings.softNotifySignals &&
+          bot &&
+          meta.lastChatId &&
+          Number.isFinite(Number(sig.netEdge)) &&
+          Number(sig.netEdge) >= Number(settings.softSignalMinEdge) &&
+          nowMs - lastSoftNotifyTs >= Math.max(60000, Number(settings.softNotifyCooldownMs))
+        ) {
+          lastSoftNotifyTs = nowMs;
+          store.patch("signals", (prev) => {
+            const arr = Array.isArray(prev) ? prev : [];
+            return [{ ...sig, test: false, soft: true }, ...arr].slice(0, 50);
+          });
+          await sendSoftNotification(meta, sig, settings);
+        }
+      }
+    } catch (e) {
+      const latencyMs = Date.now() - t0;
+      pushAvgLatency(latencyMs);
+      const msg = e?.message ? String(e.message) : String(e);
+
+      if (is404(msg)) {
+        const prev404 = (errorCounts.get(m.yes_token_id) || 0) + 1;
+        errorCounts.set(m.yes_token_id, prev404);
+        if (prev404 >= MAX_404S) {
+          errorCounts.delete(m.yes_token_id);
+          autoDisableMarket(m.yes_token_id, m.name);
+        }
+      } else {
+        errorCounts.delete(m.yes_token_id);
+      }
+
+      store.set("scan", {
+        ...(store.get("scan", {})),
+        lastTs: nowMs,
+        lastErrTs: nowMs,
+        lastErr: msg,
+        lastMarket: m.name,
+        marketsCount,
+        lastLatencyMs: latencyMs,
+        lastReason: "error",
+      });
+      log.warn("scanTick error", msg);
+    }
+  }
+
+  function start() {
+    if (timer) return;
+    timer = setInterval(scanTick, 250);
+    timer.unref?.();
+    log.info("scan worker started");
+  }
+
+  function stop() {
+    if (timer) clearInterval(timer);
+    timer = null;
+  }
+
+  return { start, stop };
+}
+
+module.exports = { createScanWorker };

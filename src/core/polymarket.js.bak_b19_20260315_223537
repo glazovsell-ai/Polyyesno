@@ -1,0 +1,235 @@
+const BASE = "https://clob.polymarket.com";
+const GAMMA = "https://gamma-api.polymarket.com";
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+async function fetchJson(url, { timeoutMs = 5000, retries = 0 } = {}) {
+  let lastErr;
+  for (let i = 0; i <= retries; i++) {
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(new Error("timeout")), timeoutMs);
+    try {
+      const res = await fetch(url, {
+        method: "GET",
+        headers: { accept: "application/json" },
+        signal: ac.signal,
+      });
+      if (!res.ok) {
+        const body = await res.text().catch(() => "");
+        throw new Error(`HTTP ${res.status} ${res.statusText} ${body}`.trim());
+      }
+      return await res.json();
+    } catch (e) {
+      lastErr = e;
+      if (i < retries) await sleep(150);
+    } finally {
+      clearTimeout(t);
+    }
+  }
+  throw lastErr;
+}
+
+async function getOrderBook(tokenId) {
+  const url = `${BASE}/book?token_id=${encodeURIComponent(tokenId)}`;
+  return fetchJson(url, { timeoutMs: 5000, retries: 1 });
+}
+
+async function getFeeRateBps(tokenId) {
+  const url = `${BASE}/fee-rate?token_id=${encodeURIComponent(tokenId)}`;
+  const j = await fetchJson(url, { timeoutMs: 5000, retries: 1 });
+  const bps = Number(j?.fee_rate_bps ?? j?.base_fee ?? j?.feeRateBps);
+  return Number.isFinite(bps) ? bps : 0;
+}
+
+function parseClobTokenIds(raw) {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw === "string") {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function toNum(v, fallback = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function detectCryptoAsset(text) {
+  const n = String(text || "").toLowerCase();
+  if (n.includes("bitcoin") || /\bbtc\b/.test(n)) return "BTC";
+  if (n.includes("ethereum") || /\beth\b/.test(n)) return "ETH";
+  return null;
+}
+
+function looksLikePriceBinary(text) {
+  const n = String(text || "").toLowerCase();
+  return [
+    "greater than",
+    "less than",
+    "above",
+    "below",
+    "higher than",
+    "lower than",
+    "up or down",
+    "up-or-down",
+  ].some((x) => n.includes(x));
+}
+
+function minutesUntilEnd(endDate) {
+  if (!endDate) return null;
+  const ts = Date.parse(endDate);
+  if (!Number.isFinite(ts)) return null;
+  return (ts - Date.now()) / 60000;
+}
+
+function minutesUntilStart(startDate) {
+  if (!startDate) return null;
+  const ts = Date.parse(startDate);
+  if (!Number.isFinite(ts)) return null;
+  return (ts - Date.now()) / 60000;
+}
+
+function isShortCryptoWindow(m, name) {
+  const asset = detectCryptoAsset(name);
+  if (!asset) return false;
+  if (!looksLikePriceBinary(name)) return false;
+
+  const startMins = minutesUntilStart(m?.startDate ?? m?.start_date);
+  const endMins = minutesUntilEnd(m?.endDate ?? m?.end_date);
+
+  if (startMins != null && startMins > 720) return false;
+  if (endMins != null) {
+    if (endMins < -3) return false;
+    if (endMins > 720) return false;
+    return true;
+  }
+
+  const n = String(name || "").toLowerCase();
+  return ["15m", "15 min", "15-minute", "15 minute", "up or down"].some((x) => n.includes(x));
+}
+
+function normalizeCrypto15mMarket(m, idx) {
+  const name = (m.question || m.title || m.slug || "unknown")
+    .slice(0, 160)
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!name) return null;
+  if (!m.enableOrderBook) return null;
+  if (!isShortCryptoWindow(m, name)) return null;
+
+  const tokens = parseClobTokenIds(m.clobTokenIds);
+  if (!Array.isArray(tokens) || tokens.length !== 2) return null;
+  const [yes, no] = tokens;
+  if (!yes || !no) return null;
+
+  const liquidity = toNum(m.liquidityClob ?? m.liquidity, 0);
+  const volume = toNum(m.volume24hr ?? m.volume24h ?? m.volume, 0);
+  const asset = detectCryptoAsset(name) || "CRYPTO";
+  const minsLeftRaw = minutesUntilEnd(m?.endDate ?? m?.end_date);
+  const minsLeft = minsLeftRaw == null ? null : Math.max(0, minsLeftRaw);
+  const startMinsRaw = minutesUntilStart(m?.startDate ?? m?.start_date);
+  const startMins = startMinsRaw == null ? null : Math.max(0, startMinsRaw);
+  const startBoost = startMins == null ? 0 : Math.max(0, 180 - startMins) * 40;
+  const urgencyBoost = minsLeft == null ? 0 : Math.max(0, 90 - minsLeft) * 120;
+
+  return {
+    name,
+    yes_token_id: yes,
+    no_token_id: no,
+    enabled: true,
+    source: "auto",
+    strategy: "crypto15m",
+    auto_rank: idx + 1,
+    fee_exponent: null,
+    liquidity_clob: liquidity,
+    volume_hint: volume,
+    priority_hint: liquidity + volume * 0.08 + urgencyBoost + startBoost,
+    gamma_id: m.id ?? null,
+    category: m.category ?? null,
+    asset,
+    end_date: m.endDate ?? m.end_date ?? null,
+    start_date: m.startDate ?? m.start_date ?? null,
+    mins_left_hint: minsLeft,
+    start_mins_hint: startMins,
+  };
+}
+
+function hasAsks(book) {
+  return Array.isArray(book?.asks) && book.asks.length > 0;
+}
+
+async function validateMarketBooks(market) {
+  try {
+    const [yesBook, noBook] = await Promise.all([
+      fetchJson(`${BASE}/book?token_id=${encodeURIComponent(market.yes_token_id)}`, { timeoutMs: 2500, retries: 0 }),
+      fetchJson(`${BASE}/book?token_id=${encodeURIComponent(market.no_token_id)}`, { timeoutMs: 2500, retries: 0 }),
+    ]);
+
+    if (!hasAsks(yesBook) || !hasAsks(noBook)) {
+      return { ok: false, reason: "empty asks" };
+    }
+
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, reason: e?.message ? String(e.message) : String(e) };
+  }
+}
+
+async function getTopCrypto15mMarkets({ limit = 72 } = {}) {
+  const safeLimit = Math.max(12, Math.min(144, Number(limit) || 72));
+  const url =
+    `${GAMMA}/markets?closed=false&limit=1000` +
+    `&order=endDate&ascending=true`;
+  const data = await fetchJson(url, { timeoutMs: 9000, retries: 2 });
+  const arr = Array.isArray(data) ? data : (data?.markets ?? []);
+  const normalized = arr
+    .map((m, i) => normalizeCrypto15mMarket(m, i))
+    .filter(Boolean)
+    .sort((a, b) => {
+      const aStart = Number.isFinite(a.start_mins_hint) ? a.start_mins_hint : Number.MAX_SAFE_INTEGER;
+      const bStart = Number.isFinite(b.start_mins_hint) ? b.start_mins_hint : Number.MAX_SAFE_INTEGER;
+      if (aStart !== bStart) return aStart - bStart;
+      const aEnd = Number.isFinite(a.mins_left_hint) ? a.mins_left_hint : Number.MAX_SAFE_INTEGER;
+      const bEnd = Number.isFinite(b.mins_left_hint) ? b.mins_left_hint : Number.MAX_SAFE_INTEGER;
+      if (aEnd !== bEnd) return aEnd - bEnd;
+      return (b.priority_hint || 0) - (a.priority_hint || 0);
+    });
+
+  const inspectCap = Math.min(normalized.length, Math.max(safeLimit * 4, 96));
+  const candidates = normalized.slice(0, inspectCap);
+  const out = [];
+  const batchSize = 6;
+
+  for (let i = 0; i < candidates.length && out.length < safeLimit; i += batchSize) {
+    const batch = candidates.slice(i, i + batchSize);
+    const checks = await Promise.all(batch.map((m) => validateMarketBooks(m)));
+    for (let j = 0; j < batch.length && out.length < safeLimit; j++) {
+      if (!checks[j]?.ok) continue;
+      out.push({
+        ...batch[j],
+        auto_rank: out.length + 1,
+        book_validated: true,
+        validated_at: new Date().toISOString(),
+      });
+    }
+  }
+
+  return out;
+}
+
+async function getTopBinaryMarkets(opts = {}) {
+  return getTopCrypto15mMarkets(opts);
+}
+
+module.exports = {
+  getOrderBook,
+  getFeeRateBps,
+  getTopBinaryMarkets,
+  getTopCrypto15mMarkets,
+};

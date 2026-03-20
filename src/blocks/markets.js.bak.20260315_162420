@@ -1,0 +1,338 @@
+const { sendWithMenu } = require("../telegram/send");
+const { renderSettings } = require("./settings");
+const { getTopBinaryMarkets } = require("../core/polymarket");
+
+function defaultMarket() {
+  return {
+    name: "",
+    yes_token_id: "",
+    no_token_id: "",
+    enabled: true,
+    fee_exponent: null,
+  };
+}
+
+function marketsInline(markets) {
+  const rows = [];
+  const top = (Array.isArray(markets) ? markets : []).slice(0, 20);
+  for (let i = 0; i < top.length; i++) {
+    const m = top[i];
+    const en = m.enabled !== false;
+    const name = (m.name || "(no name)").slice(0, 30);
+    const label = `${en ? "✅ " : "⛔ "} ${i}: ${name}`;
+    rows.push([{ text: label, callback_data: `markets:detail:${i}` }]);
+  }
+  rows.push([
+    { text: "➕  Добавить", callback_data: "markets:add" },
+    { text: "🔍 Авто-рынки", callback_data: "markets:auto" },
+  ]);
+  if ((Array.isArray(markets) ? markets : []).length > 0) {
+    rows.push([
+      { text: "🗑 Очистить все", callback_data: "markets:clearall:ask" },
+      { text: "⬅️ Назад", callback_data: "markets:back" },
+    ]);
+  } else {
+    rows.push([{ text: "⬅️ Назад", callback_data: "markets:back" }]);
+  }
+  return { reply_markup: { inline_keyboard: rows } };
+}
+
+function marketDetailInline(idx, enabled) {
+  return {
+    reply_markup: {
+      inline_keyboard: [
+        [
+          {
+            text: enabled ? "⛔  Выключить" : "✅  Включить",
+            callback_data: `markets:toggle:${idx}`,
+          },
+          { text: "🗑 Удалить", callback_data: `markets:del:${idx}` },
+        ],
+        [{ text: "⬅️ К списку", callback_data: "markets:refresh" }],
+      ],
+    },
+  };
+}
+
+function clearAllConfirmInline() {
+  return {
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: "✅ Да, удалить все", callback_data: "markets:clearall:confirm" },
+          { text: "❌ Отмена", callback_data: "markets:refresh" },
+        ],
+      ],
+    },
+  };
+}
+
+function renderMarkets(store) {
+  const arr = store.get("markets", []);
+  const markets = Array.isArray(arr) ? arr : [];
+  if (!markets.length) {
+    return {
+      markets,
+      text:
+        "🗂 Рынки\n\n" +
+        "Список пуст.\n\n" +
+        "Нажми 🔍 Авто-рынки — бот сам загрузит топ активных рынков.\n" +
+        "Или добавь вручную через ➕  Добавить:\n" +
+        "NAME | YES_TOKEN_ID | NO_TOKEN_ID | [EXP]",
+    };
+  }
+  const enabled = markets.filter((m) => m.enabled !== false).length;
+  const lines = markets.slice(0, 20).map((m, i) => {
+    const en = m.enabled !== false ? "✅ " : "⛔ ";
+    const name = (m.name || "(no name)").slice(0, 40);
+    return `${en} [${i}] ${name}`;
+  });
+  const extra = markets.length > 20 ? `\n...ещё ${markets.length - 20}` : "";
+  return {
+    markets,
+    text:
+      `🗂 Рынки (${enabled} активных / ${markets.length} всего)\n\n` +
+      lines.join("\n") +
+      extra +
+      "\n\nНажми на рынок чтобы включить/выключить или удалить.",
+  };
+}
+
+function renderMarketDetail(m, idx) {
+  const en = m.enabled !== false ? "✅  Включён" : "⛔  Выключен";
+  const exp = m.fee_exponent == null ? "default" : String(m.fee_exponent);
+  const yes = m.yes_token_id ? m.yes_token_id.slice(0, 16) + "..." : "—";
+  const no = m.no_token_id ? m.no_token_id.slice(0, 16) + "..." : "—";
+  return (
+    `📌 Рынок [${idx}]\n\n` +
+    `Название: ${m.name || "(no name)"}\n` +
+    `Статус: ${en}\n` +
+    `YES token: ${yes}\n` +
+    `NO  token: ${no}\n` +
+    `fee_exp: ${exp}`
+  );
+}
+
+function parseAddLine(line) {
+  const parts = String(line || "")
+    .split("|")
+    .map((s) => s.trim())
+    .filter((s) => s.length);
+  if (parts.length < 3) return null;
+  const name = parts[0];
+  const yes = parts[1];
+  const no = parts[2];
+  const exp = parts[3] != null ? Number(parts[3]) : null;
+  if (!name || !yes || !no) return null;
+  return { name, yes, no, exp: Number.isFinite(exp) ? exp : null };
+}
+
+function marketsBlock({ store, log }) {
+  return {
+    name: "markets",
+    handlers: [
+      {
+        name: "open_from_settings",
+        match: ({ kind, text }) => kind === "callback" && text === "settings:markets",
+        handle: async ({ bot, chatId, answerCb }) => {
+          await answerCb("OK");
+          const { markets, text: t } = renderMarkets(store);
+          await sendWithMenu(bot, chatId, t, marketsInline(markets));
+        },
+      },
+      {
+        name: "refresh",
+        match: ({ kind, text }) => kind === "callback" && text === "markets:refresh",
+        handle: async ({ bot, chatId, answerCb }) => {
+          await answerCb("OK");
+          const { markets, text: t } = renderMarkets(store);
+          await sendWithMenu(bot, chatId, t, marketsInline(markets));
+        },
+      },
+      {
+        name: "clearall_ask",
+        match: ({ kind, text }) => kind === "callback" && text === "markets:clearall:ask",
+        handle: async ({ bot, chatId, answerCb }) => {
+          await answerCb("OK");
+          const markets = store.get("markets", []);
+          const total = Array.isArray(markets) ? markets.length : 0;
+          await sendWithMenu(
+            bot,
+            chatId,
+            `⚠️ Удалить все ${total} рынков из списка?\nЭто действие нельзя отменить.`,
+            clearAllConfirmInline()
+          );
+        },
+      },
+      {
+        name: "clearall_confirm",
+        match: ({ kind, text }) => kind === "callback" && text === "markets:clearall:confirm",
+        handle: async ({ bot, chatId, answerCb }) => {
+          await answerCb("Очищаю...");
+          store.set("markets", []);
+          const { markets, text: t } = renderMarkets(store);
+          await sendWithMenu(bot, chatId, "🗑 Все рынки удалены.");
+          await sendWithMenu(bot, chatId, t, marketsInline(markets));
+        },
+      },
+      {
+        name: "detail",
+        match: ({ kind, text }) => kind === "callback" && text.startsWith("markets:detail:"),
+        handle: async ({ bot, chatId, text, answerCb }) => {
+          const idx = Number(text.split(":").pop());
+          await answerCb("OK");
+          const markets = store.get("markets", []);
+          const m = markets[idx];
+          if (!m) {
+            await sendWithMenu(bot, chatId, "Рынок не найден.");
+            return;
+          }
+          await sendWithMenu(
+            bot,
+            chatId,
+            renderMarketDetail(m, idx),
+            marketDetailInline(idx, m.enabled !== false)
+          );
+        },
+      },
+      {
+        name: "auto",
+        match: ({ kind, text }) => kind === "callback" && text === "markets:auto",
+        handle: async ({ bot, chatId, answerCb }) => {
+          await answerCb("Загружаю...");
+          await sendWithMenu(bot, chatId, "🔍 Запрашиваю топ бинарных рынков (политика, спорт, события)...");
+          try {
+            const fetched = await getTopBinaryMarkets({ limit: 30 });
+            if (!fetched.length) {
+              await sendWithMenu(bot, chatId, "⚠️ Gamma API вернул 0 рынков. Попробуйте позже.");
+              return;
+            }
+            let addedCount = 0;
+            store.patch("markets", (prev) => {
+              const existing = Array.isArray(prev) ? prev : [];
+              const existingIds = new Set(existing.map((m) => m.yes_token_id));
+              const newOnes = fetched
+                .filter((m) => !existingIds.has(m.yes_token_id))
+                .map((m) => ({ ...defaultMarket(), ...m, enabled: true }));
+              addedCount = newOnes.length;
+              return [...existing, ...newOnes];
+            });
+            const { markets } = renderMarkets(store);
+            await sendWithMenu(
+              bot,
+              chatId,
+              `✅  Авто-рынки загружены (без крипто Up/Down).\nНовых добавлено: ${addedCount}\nВсего в списке: ${markets.length}`,
+              marketsInline(markets)
+            );
+          } catch (e) {
+            log.warn("auto-markets error", e?.message);
+            await sendWithMenu(bot, chatId, `❌  Ошибка загрузки рынков: ${e?.message || e}`);
+          }
+        },
+      },
+      {
+        name: "add",
+        match: ({ kind, text }) => kind === "callback" && text === "markets:add",
+        handle: async ({ bot, chatId, answerCb }) => {
+          store.set("pending", { type: "addMarket", ts: Date.now() });
+          await answerCb("Ок");
+          await sendWithMenu(
+            bot,
+            chatId,
+            "Отправь строку:\nNAME | YES_TOKEN_ID | NO_TOKEN_ID | [EXP]\n\nПример:\nBTC 15m | 0x...yes | 0x...no | 2"
+          );
+        },
+      },
+      {
+        name: "pending_add",
+        match: ({ kind }) => {
+          if (kind !== "message") return false;
+          const p = store.get("pending", null);
+          return !!p && p.type === "addMarket";
+        },
+        handle: async ({ bot, chatId, text }) => {
+          const parsed = parseAddLine(text);
+          if (!parsed) {
+            await sendWithMenu(bot, chatId, "Неверный формат. Нужно: NAME | YES_TOKEN_ID | NO_TOKEN_ID | [EXP]");
+            return;
+          }
+          const m = {
+            ...defaultMarket(),
+            name: parsed.name,
+            yes_token_id: parsed.yes,
+            no_token_id: parsed.no,
+            fee_exponent: parsed.exp,
+            enabled: true,
+          };
+          store.patch("markets", (prev) => {
+            const arr = Array.isArray(prev) ? prev : [];
+            return [...arr, m];
+          });
+          store.del("pending");
+          const { markets, text: t } = renderMarkets(store);
+          await sendWithMenu(bot, chatId, "✅ Рынок добавлен.");
+          await sendWithMenu(bot, chatId, t, marketsInline(markets));
+        },
+      },
+      {
+        name: "toggle",
+        match: ({ kind, text }) => kind === "callback" && text.startsWith("markets:toggle:"),
+        handle: async ({ bot, chatId, text, answerCb }) => {
+          const idx = Number(text.split(":").pop());
+          await answerCb("Ок");
+          store.patch("markets", (prev) => {
+            const arr = Array.isArray(prev) ? [...prev] : [];
+            if (!arr[idx]) return arr;
+            arr[idx] = { ...arr[idx], enabled: arr[idx].enabled === false };
+            return arr;
+          });
+          const markets = store.get("markets", []);
+          const m = markets[idx];
+          if (!m) {
+            await sendWithMenu(bot, chatId, "Рынок не найден.");
+            return;
+          }
+          await sendWithMenu(
+            bot,
+            chatId,
+            renderMarketDetail(m, idx),
+            marketDetailInline(idx, m.enabled !== false)
+          );
+        },
+      },
+      {
+        name: "delete",
+        match: ({ kind, text }) => kind === "callback" && text.startsWith("markets:del:"),
+        handle: async ({ bot, chatId, text, answerCb }) => {
+          const idx = Number(text.split(":").pop());
+          await answerCb("Удаляю...");
+          store.patch("markets", (prev) => {
+            const arr = Array.isArray(prev) ? [...prev] : [];
+            if (idx >= 0 && idx < arr.length) arr.splice(idx, 1);
+            return arr;
+          });
+          const { markets, text: t } = renderMarkets(store);
+          await sendWithMenu(bot, chatId, "🗑 Рынок удалён.");
+          await sendWithMenu(bot, chatId, t, marketsInline(markets));
+        },
+      },
+      {
+        name: "back",
+        match: ({ kind, text }) => kind === "callback" && text === "markets:back",
+        handle: async ({ bot, chatId, answerCb }) => {
+          await answerCb("OK");
+          await sendWithMenu(bot, chatId, renderSettings(store), {
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: "🗂 Рынки", callback_data: "settings:markets" }],
+                [{ text: "⬅️ Назад", callback_data: "settings:back" }],
+              ],
+            },
+          });
+        },
+      },
+    ],
+  };
+}
+
+module.exports = { marketsBlock, renderMarkets, marketsInline };

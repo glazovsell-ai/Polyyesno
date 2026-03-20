@@ -1,0 +1,111 @@
+const BASE = "https://clob.polymarket.com";
+const GAMMA = "https://gamma-api.polymarket.com";
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+async function fetchJson(url, { timeoutMs = 5000, retries = 0 } = {}) {
+  let lastErr;
+  for (let i = 0; i <= retries; i++) {
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(new Error("timeout")), timeoutMs);
+    try {
+      const res = await fetch(url, {
+        method: "GET",
+        headers: { accept: "application/json" },
+        signal: ac.signal,
+      });
+      if (!res.ok) {
+        const body = await res.text().catch(() => "");
+        throw new Error(`HTTP ${res.status} ${res.statusText} ${body}`.trim());
+      }
+      return await res.json();
+    } catch (e) {
+      lastErr = e;
+      if (i < retries) await sleep(150);
+    } finally {
+      clearTimeout(t);
+    }
+  }
+  throw lastErr;
+}
+
+async function getOrderBook(tokenId) {
+  const url = `${BASE}/book?token_id=${encodeURIComponent(tokenId)}`;
+  return fetchJson(url, { timeoutMs: 5000, retries: 1 });
+}
+
+async function getFeeRateBps(tokenId) {
+  const url = `${BASE}/fee-rate?token_id=${encodeURIComponent(tokenId)}`;
+  const j = await fetchJson(url, { timeoutMs: 5000, retries: 1 });
+  const bps = Number(j?.fee_rate_bps ?? j?.base_fee ?? j?.feeRateBps);
+  return Number.isFinite(bps) ? bps : 0;
+}
+
+function parseClobTokenIds(raw) {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw === "string") {
+    try { return JSON.parse(raw); } catch { return []; }
+  }
+  return [];
+}
+
+function isCryptoUpDown(name) {
+  const n = (name || "").toLowerCase();
+  if (n.includes("up or down")) return true;
+  if (n.includes("up-or-down")) return true;
+  const cryptos = ["btc", "eth", "sol", "xrp", "bnb", "doge", "avax", "matic"];
+  const timeWords = ["15m", "1h", "2h", "4h", "6h", "12h", "24h", "eod", "tonight",
+                     "today", "tomorrow", "this week", "end of"];
+  const hasCrypto = cryptos.some((c) => n.includes(c));
+  const hasTime = timeWords.some((t) => n.includes(t));
+  if (hasCrypto && hasTime) return true;
+  return false;
+}
+
+/**
+ * Fetch active binary markets from Gamma API.
+ * Only returns markets with:
+ *   - exactly 2 CLOB token IDs
+ *   - enableOrderBook === true  (has active CLOB orderbook)
+ *   - liquidityClob > 0         (actually has liquidity)
+ * Excludes short-term crypto Up/Down markets.
+ */
+async function getTopBinaryMarkets({ limit = 30 } = {}) {
+  const url =
+    `${GAMMA}/markets?active=true&closed=false&limit=300` +
+    `&order=volume&ascending=false`;
+  const data = await fetchJson(url, { timeoutMs: 8000, retries: 2 });
+  const arr = Array.isArray(data) ? data : (data?.markets ?? []);
+  const result = [];
+  for (const m of arr) {
+    // Must have CLOB orderbook enabled
+    if (!m.enableOrderBook) continue;
+    // Must have some CLOB liquidity
+    const liq = Number(m.liquidityClob ?? m.liquidity ?? 0);
+    if (liq <= 0) continue;
+
+    const tokens = parseClobTokenIds(m.clobTokenIds);
+    if (!Array.isArray(tokens) || tokens.length !== 2) continue;
+    const [yes, no] = tokens;
+    if (!yes || !no) continue;
+
+    const name = (m.question || m.title || m.slug || "unknown")
+      .slice(0, 60)
+      .replace(/\s+/g, " ")
+      .trim();
+
+    if (isCryptoUpDown(name)) continue;
+
+    result.push({ name, yes_token_id: yes, no_token_id: no });
+    if (result.length >= limit) break;
+  }
+  return result;
+}
+
+module.exports = {
+  getOrderBook,
+  getFeeRateBps,
+  getTopBinaryMarkets,
+};

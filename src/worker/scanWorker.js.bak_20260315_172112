@@ -1,0 +1,524 @@
+const { scanMarket } = require("../core/scan");
+const api = require("../core/polymarket");
+
+function pickEnabledMarkets(all) {
+  return (Array.isArray(all) ? all : []).filter((m) => m && m.enabled !== false);
+}
+
+function makeRollingAvg(n) {
+  const buf = [];
+  return function push(val) {
+    buf.push(val);
+    if (buf.length > n) buf.shift();
+    return buf.reduce((a, b) => a + b, 0) / buf.length;
+  };
+}
+
+const MAX_404S = 3;
+
+function toNum(v, fallback = null) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function marketKey(m) {
+  return m?.yes_token_id || m?.id || m?.name || "unknown";
+}
+
+function normalizeScore(m, statsForMarket) {
+  const lastNet = toNum(statsForMarket?.lastNetEdge, null);
+  const bestNet = toNum(statsForMarket?.bestNetEdge, null);
+  const hint = toNum(m?.priority_hint, 0) || 0;
+  const liquidity = toNum(m?.liquidity_clob, 0) || 0;
+  const volume = toNum(m?.volume_hint, 0) || 0;
+  const okCount = toNum(statsForMarket?.okCount, 0) || 0;
+  const err404 = toNum(statsForMarket?.err404Count, 0) || 0;
+
+  let score = 0;
+  if (lastNet != null) score += lastNet * 100000;
+  if (bestNet != null) score += bestNet * 50000;
+  score += Math.min(hint, 1_000_000) / 200;
+  score += Math.min(liquidity, 100_000) / 100;
+  score += Math.min(volume, 1_000_000) / 5000;
+  score += okCount * 2;
+  score -= err404 * 100;
+  return score;
+}
+
+function getSettings() {
+  return null;
+}
+
+function createScanWorker({ store, log, bot }) {
+  const feeCache = new Map();
+  const errorCounts = new Map();
+  let timer = null;
+  let lastAt = 0;
+  let lastSoftNotifyTs = 0;
+  let softWindow = null;
+  let lastUniverseRefreshAt = 0;
+  let hotCursor = 0;
+  let warmCursor = 0;
+  let coldCursor = 0;
+  const pushAvgLatency = makeRollingAvg(20);
+
+  function settingsNow() {
+    const s = store.get("settings", {});
+    const legacyMin = Number(s.testSignalMinEdge);
+    const legacyEnabled = s.testNotifySignals;
+    const legacyCooldown = Number(s.testNotifyCooldownMs);
+    return {
+      minEdge: Number.isFinite(Number(s.minEdge)) ? Number(s.minEdge) : 0.003,
+      slippageBuffer: Number.isFinite(Number(s.slippageBuffer)) ? Number(s.slippageBuffer) : 0.002,
+      feeBuffer: Number.isFinite(Number(s.feeBuffer)) ? Number(s.feeBuffer) : 0,
+      scanIntervalMs: Number.isFinite(Number(s.scanIntervalMs)) ? Number(s.scanIntervalMs) : 1200,
+      feeExponentDefault: Number.isFinite(Number(s.feeExponentDefault)) ? Number(s.feeExponentDefault) : 2,
+      notifySignals: s.notifySignals == null ? true : !!s.notifySignals,
+      softNotifySignals:
+        s.softNotifySignals == null
+          ? (legacyEnabled == null ? true : !!legacyEnabled)
+          : !!s.softNotifySignals,
+      softSignalMinEdge: Number.isFinite(Number(s.softSignalMinEdge))
+        ? Number(s.softSignalMinEdge)
+        : (Number.isFinite(legacyMin) ? legacyMin : -1.05),
+      softNotifyCooldownMs: Number.isFinite(Number(s.softNotifyCooldownMs))
+        ? Number(s.softNotifyCooldownMs)
+        : (Number.isFinite(legacyCooldown) ? legacyCooldown : 300000),
+      hotCount: Number.isFinite(Number(s.hotCount)) ? Number(s.hotCount) : 32,
+      warmCount: Number.isFinite(Number(s.warmCount)) ? Number(s.warmCount) : 88,
+      warmEvery: Number.isFinite(Number(s.warmEvery)) ? Number(s.warmEvery) : 4,
+      coldEvery: Number.isFinite(Number(s.coldEvery)) ? Number(s.coldEvery) : 12,
+      universeRefreshMs: Number.isFinite(Number(s.universeRefreshMs)) ? Number(s.universeRefreshMs) : 900000,
+      autoUniverseLimit: Number.isFinite(Number(s.autoUniverseLimit)) ? Number(s.autoUniverseLimit) : 120,
+    };
+  }
+
+  function shouldRun() {
+    const run = store.get("run", { enabled: false, mode: "scan" });
+    return !!run.enabled && (run.mode || "scan") === "scan";
+  }
+
+  function is404(errMsg) {
+    return typeof errMsg === "string" && errMsg.includes("404");
+  }
+
+  function migrateLegacyAutoMarkets() {
+    const all = store.get("markets", []);
+    if (!Array.isArray(all) || all.length < 10) return;
+    const hasSource = all.some((m) => m && m.source);
+    if (hasSource) return;
+    store.patch("markets", (prev) => {
+      const arr = Array.isArray(prev) ? prev : [];
+      return arr.map((m, i) => ({ ...m, source: "auto", auto_rank: i + 1 }));
+    });
+    log.info(`legacy markets migrated to auto-source: ${all.length}`);
+  }
+
+  async function refreshAutoUniverseIfDue(nowMs, settings) {
+    migrateLegacyAutoMarkets();
+    const markets = store.get("markets", []);
+    const hasAutoUniverse = Array.isArray(markets) && markets.some((m) => m?.source === "auto");
+    if (!hasAutoUniverse) return;
+    if (nowMs - lastUniverseRefreshAt < Math.max(60000, settings.universeRefreshMs)) return;
+
+    try {
+      const fetched = await api.getTopBinaryMarkets({ limit: settings.autoUniverseLimit });
+      lastUniverseRefreshAt = nowMs;
+      store.patch("markets", (prev) => {
+        const arr = Array.isArray(prev) ? prev : [];
+        const manual = arr.filter((m) => m?.source !== "auto");
+        const prevById = new Map(arr.map((m) => [marketKey(m), m]));
+        const freshAuto = fetched.map((m, idx) => {
+          const old = prevById.get(marketKey(m));
+          return {
+            ...m,
+            enabled: old ? old.enabled !== false : true,
+            fee_exponent: old && old.fee_exponent != null ? old.fee_exponent : null,
+            source: "auto",
+            auto_rank: idx + 1,
+          };
+        });
+        return [...manual, ...freshAuto];
+      });
+      store.patch("scan", (prev) => ({
+        ...(prev || {}),
+        universeLastRefreshTs: nowMs,
+        universeCount: fetched.length,
+        universeLastErr: null,
+      }));
+      log.info(`auto-universe refreshed: ${fetched.length}`);
+    } catch (e) {
+      lastUniverseRefreshAt = nowMs;
+      const msg = e?.message ? String(e.message) : String(e);
+      store.patch("scan", (prev) => ({
+        ...(prev || {}),
+        universeLastRefreshTs: nowMs,
+        universeLastErr: msg,
+      }));
+      log.warn("auto-universe refresh error", msg);
+    }
+  }
+
+  function updateMarketStats(market, patch) {
+    const key = marketKey(market);
+    store.patch("scanStats", (prev) => {
+      const obj = prev && typeof prev === "object" ? { ...prev } : {};
+      const cur = obj[key] && typeof obj[key] === "object" ? obj[key] : {};
+      const next = { ...cur, ...patch };
+      if (patch.lastNetEdge != null) {
+        const best = toNum(cur.bestNetEdge, null);
+        const curNet = Number(patch.lastNetEdge);
+        next.bestNetEdge = best == null ? curNet : Math.max(best, curNet);
+      }
+      obj[key] = next;
+      return obj;
+    });
+  }
+
+  function buildPriorityBuckets(markets, settings, nowMs) {
+    const stats = store.get("scanStats", {});
+    const ranked = markets
+      .map((m, idx) => {
+        const st = stats[marketKey(m)] || {};
+        return {
+          market: m,
+          idx,
+          score: normalizeScore(m, st),
+          lastNetEdge: toNum(st.lastNetEdge, null),
+        };
+      })
+      .sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        return a.idx - b.idx;
+      });
+
+    const hotCount = Math.max(8, Math.min(60, settings.hotCount));
+    const warmCount = Math.max(0, Math.min(180, settings.warmCount));
+
+    const hot = ranked.slice(0, hotCount).map((x) => x.market);
+    const warm = ranked.slice(hotCount, hotCount + warmCount).map((x) => x.market);
+    const cold = ranked.slice(hotCount + warmCount).map((x) => x.market);
+
+    store.patch("scan", (prev) => ({
+      ...(prev || {}),
+      hotCount: hot.length,
+      warmCount: warm.length,
+      coldCount: cold.length,
+      priorityBuiltTs: nowMs,
+      hotPreview: hot.slice(0, 5).map((m) => m.name),
+    }));
+
+    return { hot, warm, cold };
+  }
+
+  function nextFromBucket(bucket, cursorRefName) {
+    if (!bucket.length) return null;
+    if (cursorRefName === "hot") {
+      const m = bucket[hotCursor % bucket.length];
+      hotCursor = (hotCursor + 1) % 1000000;
+      return m;
+    }
+    if (cursorRefName === "warm") {
+      const m = bucket[warmCursor % bucket.length];
+      warmCursor = (warmCursor + 1) % 1000000;
+      return m;
+    }
+    const m = bucket[coldCursor % bucket.length];
+    coldCursor = (coldCursor + 1) % 1000000;
+    return m;
+  }
+
+  function pickNextMarket(markets, settings, nowMs) {
+    const { hot, warm, cold } = buildPriorityBuckets(markets, settings, nowMs);
+    const tickNo = Number(store.get("scanTickNo", 0)) || 0;
+    store.set("scanTickNo", (tickNo + 1) % 1000000);
+
+    let tier = "hot";
+    let market = null;
+
+    const warmEvery = Math.max(2, settings.warmEvery);
+    const coldEvery = Math.max(warmEvery + 1, settings.coldEvery);
+
+    if (cold.length && tickNo % coldEvery === coldEvery - 1) {
+      tier = "cold";
+      market = nextFromBucket(cold, "cold");
+    } else if (warm.length && tickNo % warmEvery === warmEvery - 1) {
+      tier = "warm";
+      market = nextFromBucket(warm, "warm");
+    } else {
+      tier = "hot";
+      market = nextFromBucket(hot, "hot");
+    }
+
+    if (!market && hot.length) {
+      tier = "hot";
+      market = nextFromBucket(hot, "hot");
+    }
+    if (!market && warm.length) {
+      tier = "warm";
+      market = nextFromBucket(warm, "warm");
+    }
+    if (!market && cold.length) {
+      tier = "cold";
+      market = nextFromBucket(cold, "cold");
+    }
+
+    return { market, tier, hotCount: hot.length, warmCount: warm.length, coldCount: cold.length };
+  }
+
+  async function sendSoftNotification(meta, sig, settings) {
+    if (!bot || !meta.lastChatId) return null;
+    const gap = Number(settings.minEdge) - Number(sig.netEdge);
+    const text =
+      `🟡 SOFT SIGNAL\n` +
+      `${sig.market}\n` +
+      `YES ask=${sig.yesAsk.toFixed(4)}  NO ask=${sig.noAsk.toFixed(4)}\n` +
+      `sum=${sig.sumAsk.toFixed(4)}  net=${sig.netEdge.toFixed(6)}\n` +
+      `до real-порога: ${gap.toFixed(6)}\n` +
+      `reason=soft threshold\n` +
+      `Это мягкий сигнал для проверки сканера, не реальный вход.`;
+    try {
+      await bot.sendMessage(meta.lastChatId, text);
+    } catch (_) {
+      return null;
+    }
+    return null;
+  }
+
+  function considerSoftCandidate(sig, nowMs, settings) {
+    if (!Number.isFinite(Number(sig?.netEdge))) return;
+    if (Number(sig.netEdge) < Number(settings.softSignalMinEdge)) return;
+
+    if (!softWindow) {
+      softWindow = {
+        startedAt: nowMs,
+        bestAt: nowMs,
+        count: 1,
+        sig,
+      };
+      return;
+    }
+
+    softWindow.count += 1;
+    if (Number(sig.netEdge) > Number(softWindow.sig?.netEdge ?? -Infinity)) {
+      softWindow.sig = sig;
+      softWindow.bestAt = nowMs;
+    }
+  }
+
+  async function flushSoftWindowIfDue(nowMs, settings) {
+    if (!softWindow) return;
+    const cooldownMs = Math.max(60000, Number(settings.softNotifyCooldownMs));
+    const elapsed = nowMs - Number(softWindow.startedAt || nowMs);
+    if (elapsed < cooldownMs) return;
+
+    const meta = store.get("meta", {});
+    const payload = {
+      ...softWindow,
+      windowMs: elapsed,
+    };
+    lastSoftNotifyTs = nowMs;
+    store.patch("signals", (prev) => {
+      const arr = Array.isArray(prev) ? prev : [];
+      return [{ ...payload.sig, test: false, soft: true, windowMs: elapsed, candidateCount: payload.count }, ...arr].slice(0, 50);
+    });
+    await sendBestSoftNotification(meta, payload, settings);
+    softWindow = null;
+  }
+
+  function autoDisableMarket(tokenId, name) {
+    store.patch("markets", (prev) => {
+      const arr = Array.isArray(prev) ? prev : [];
+      return arr.map((m) => (m.yes_token_id === tokenId ? { ...m, enabled: false } : m));
+    });
+    log.warn(`auto-disabled market (404x${MAX_404S}): ${name}`);
+  }
+
+  async function scanTick() {
+    const nowMs = Date.now();
+    const once = store.get("scanOnce", null);
+    const doOnce = once && Number.isFinite(Number(once)) && nowMs - Number(once) < 30000;
+    if (doOnce) store.del("scanOnce");
+    if (!doOnce && !shouldRun()) return;
+
+    const settings = settingsNow();
+    await flushSoftWindowIfDue(nowMs, settings);
+    const intervalMs = Math.max(250, Math.min(60000, settings.scanIntervalMs));
+    if (!doOnce && nowMs - lastAt < intervalMs) return;
+    lastAt = nowMs;
+
+    await refreshAutoUniverseIfDue(nowMs, settings);
+
+    const marketsAll = store.get("markets", []);
+    const markets = pickEnabledMarkets(marketsAll);
+    const marketsCount = markets.length;
+    if (!marketsCount) {
+      store.set("scan", {
+        ...(store.get("scan", {})),
+        lastTs: nowMs,
+        marketsCount: 0,
+        lastReason: "no markets",
+      });
+      return;
+    }
+
+    const picked = pickNextMarket(markets, settings, nowMs);
+    const m = picked.market;
+    if (!m) {
+      store.patch("scan", (prev) => ({
+        ...(prev || {}),
+        lastTs: nowMs,
+        marketsCount,
+        lastReason: "no candidate",
+      }));
+      return;
+    }
+
+    const t0 = Date.now();
+
+    try {
+      const r = await scanMarket({ api, feeCache, market: m, settings, nowMs });
+      const latencyMs = Date.now() - t0;
+      const avgLatencyMs = Math.round(pushAvgLatency(latencyMs));
+
+      errorCounts.delete(m.yes_token_id);
+      updateMarketStats(m, {
+        lastSeenTs: nowMs,
+        okCount: (toNum((store.get("scanStats", {})[marketKey(m)]?.okCount), 0) || 0) + 1,
+        lastLatencyMs: latencyMs,
+        lastNetEdge: r.ok ? r.netEdge : null,
+        err404Count: 0,
+      });
+
+      const reason = !r.ok
+        ? (r.reason || "scan error")
+        : r.pass
+          ? "signal"
+          : `no edge (net=${Number(r.netEdge).toFixed(5)})`;
+
+      store.set("scan", {
+        lastTs: nowMs,
+        lastOkTs: nowMs,
+        lastMarket: m.name,
+        marketsCount,
+        lastLatencyMs: latencyMs,
+        avgLatencyMs,
+        lastIntervalMs: intervalMs,
+        lastReason: reason,
+        lastNetEdge: r.ok ? r.netEdge : null,
+        lastErr: null,
+        lastTier: picked.tier,
+        hotCount: picked.hotCount,
+        warmCount: picked.warmCount,
+        coldCount: picked.coldCount,
+        last: r,
+      });
+
+      if (r.ok) {
+        const sig = {
+          ts: nowMs,
+          market: r.marketName,
+          yesAsk: r.yes.ask,
+          noAsk: r.no.ask,
+          sumAsk: r.sumAsk,
+          grossEdge: r.grossEdge,
+          feeUsdc: r.feeUsdc,
+          buffersUsdc: r.buffersUsdc,
+          netEdge: r.netEdge,
+          minSize: r.minSize,
+          yesFeeBps: r.yes.fee_bps,
+          noFeeBps: r.no.fee_bps,
+          feeExponent: r.feeExponent,
+          tier: picked.tier,
+        };
+        const meta = store.get("meta", {});
+
+        if (r.pass) {
+          store.patch("signals", (prev) => {
+            const arr = Array.isArray(prev) ? prev : [];
+            return [{ ...sig, test: false, soft: false }, ...arr].slice(0, 50);
+          });
+          if (settings.notifySignals && bot && meta.lastChatId) {
+            const t =
+              `🟢 REAL SIGNAL: ${sig.market}\n` +
+              `tier=${sig.tier}\n` +
+              `YES ask=${sig.yesAsk.toFixed(4)}  NO ask=${sig.noAsk.toFixed(4)}\n` +
+              `sum=${sig.sumAsk.toFixed(4)}  net=${sig.netEdge.toFixed(6)}\n` +
+              `fee=${sig.feeUsdc.toFixed(6)}  minSize≈${sig.minSize.toFixed(2)}`;
+            bot.sendMessage(meta.lastChatId, t).catch(() => null);
+          }
+        } else if (
+          settings.softNotifySignals &&
+          bot &&
+          meta.lastChatId &&
+          Number.isFinite(Number(sig.netEdge)) &&
+          Number(sig.netEdge) >= Number(settings.softSignalMinEdge)
+        ) {
+          considerSoftCandidate(sig, nowMs, settings);
+          if (!Number.isFinite(lastSoftNotifyTs) || nowMs - lastSoftNotifyTs >= Math.max(60000, Number(settings.softNotifyCooldownMs))) {
+            await flushSoftWindowIfDue(nowMs, settings);
+          }
+        }
+      }
+    } catch (e) {
+      const latencyMs = Date.now() - t0;
+      pushAvgLatency(latencyMs);
+      const msg = e?.message ? String(e.message) : String(e);
+      const prev404 = errorCounts.get(m.yes_token_id) || 0;
+
+      if (is404(msg)) {
+        const next404 = prev404 + 1;
+        errorCounts.set(m.yes_token_id, next404);
+        updateMarketStats(m, {
+          lastSeenTs: nowMs,
+          lastErrTs: nowMs,
+          lastErr: msg,
+          err404Count: next404,
+        });
+        if (next404 >= MAX_404S) {
+          errorCounts.delete(m.yes_token_id);
+          autoDisableMarket(m.yes_token_id, m.name);
+        }
+      } else {
+        errorCounts.delete(m.yes_token_id);
+        updateMarketStats(m, {
+          lastSeenTs: nowMs,
+          lastErrTs: nowMs,
+          lastErr: msg,
+        });
+      }
+
+      store.set("scan", {
+        ...(store.get("scan", {})),
+        lastTs: nowMs,
+        lastErrTs: nowMs,
+        lastErr: msg,
+        lastMarket: m.name,
+        marketsCount,
+        lastLatencyMs: latencyMs,
+        lastReason: "error",
+        lastTier: picked.tier,
+        hotCount: picked.hotCount,
+        warmCount: picked.warmCount,
+        coldCount: picked.coldCount,
+      });
+      log.warn("scanTick error", msg);
+    }
+  }
+
+  function start() {
+    if (timer) return;
+    timer = setInterval(scanTick, 250);
+    timer.unref?.();
+    log.info("scan worker started");
+  }
+
+  function stop() {
+    if (timer) clearInterval(timer);
+    timer = null;
+  }
+
+  return { start, stop };
+}
+
+module.exports = { createScanWorker };

@@ -1,0 +1,14 @@
+node_modules/
+.env
+.env.*
+data/
+*.log
+logs/
+tmp/
+temp/
+*.tgz
+*.tar.gz
+*.db
+*.sqlite
+*.sqlite3
+.DS_Store

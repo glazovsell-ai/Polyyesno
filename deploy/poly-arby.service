@@ -1,0 +1,16 @@
+[Unit]
+Description=poly-arby telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/poly-arby
+ExecStart=/usr/bin/node /root/poly-arby/src/index.js
+Restart=always
+RestartSec=3
+Environment=LOG_LEVEL=info
+# Environment=TG_TOKEN=...   # optional override
+
+[Install]
+WantedBy=multi-user.target
