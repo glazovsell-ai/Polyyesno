@@ -32,6 +32,7 @@ const BREACH_LATEST_PATH = path.join(DATA_DIR, 'crypto15m_ws_breach_latest.json'
 const NEAR_FOCUS_LEDGER_PATH = path.join(DATA_DIR, 'crypto15m_ws_near_focus_ledger.ndjson');
 const NEAR_FOCUS_SUMMARY_PATH = path.join(DATA_DIR, 'crypto15m_ws_near_focus_summary.json');
 const BREACH_REJECT_LEDGER_PATH = path.join(DATA_DIR, 'crypto15m_ws_breach_reject_ledger.ndjson');
+const REJECT_BREAKDOWN_PATH = path.join(DATA_DIR, 'crypto15m_ws_reject_breakdown.json');
 const ENV_PATH = path.join(ROOT, '.env');
 const DETECTOR_VERSION = 'b47';
 
@@ -714,6 +715,8 @@ class Detector {
     this.rawBreachRejectByKey = new Map();
     this.rawBreachRejectReasonCounts = Object.create(null);
     this.lastRawBreachReject = null;
+    this.rejectBreakdown = { cooldown_duplicate: 0, fee_killed: 0, too_small: 0, stale_book: 0, weak_persistence: 0, insufficient_depth: 0 };
+    this.rejectBreakdownTimer = null;
     this.nearFocusByMarket = new Map();
     this.nearFocusGlobal = { entries: 0, exits: 0, belowOneCount: 0, bestObservedSum: null, sessionSeq: 0, lastEntryAt: null, lastExitAt: null };
     this.lastNearFocus = null;
@@ -1132,6 +1135,8 @@ class Detector {
     writeFileAtomic(NEAR_FOCUS_SUMMARY_PATH, JSON.stringify({ updatedAt: nowIso(), detectorVersion: DETECTOR_VERSION, status: 'starting' }, null, 2));
     this.reloadTimer = setInterval(() => this.checkWatchlistReload(), CFG.watchlistReloadMs);
     if (this.reloadTimer && typeof this.reloadTimer.unref === 'function') this.reloadTimer.unref();
+    this.rejectBreakdownTimer = setInterval(() => this.writeRejectBreakdown(), 60000);
+    if (this.rejectBreakdownTimer && typeof this.rejectBreakdownTimer.unref === 'function') this.rejectBreakdownTimer.unref();
     this.heartbeatTimer = setInterval(() => this.writeHeartbeat(), CFG.heartbeatMs);
     if (this.heartbeatTimer && typeof this.heartbeatTimer.unref === 'function') this.heartbeatTimer.unref();
     if (CFG.telegramHeartbeatMs > 0) {
@@ -2270,6 +2275,15 @@ class Detector {
     this.rawBreachRejectByKey.set(key, now);
     this.rawBreachRejectCount += 1;
     this.rawBreachRejectReasonCounts[reason] = (this.rawBreachRejectReasonCounts[reason] || 0) + 1;
+    if (reason === 'cooldown_duplicate') this.rejectBreakdown.cooldown_duplicate += 1;
+    else if (reason === 'gross100_too_small') this.rejectBreakdown.fee_killed += 1;
+    else if (reason === 'depth_too_small') this.rejectBreakdown.too_small += 1;
+    else if (reason === 'confirm_not_met') this.rejectBreakdown.weak_persistence += 1;
+    else if (reason === 'depth_invalid') this.rejectBreakdown.insufficient_depth += 1;
+    else if (reason === 'gate_fail_usable_candidate') {
+      if (sample && !sample.isFreshPair) this.rejectBreakdown.stale_book += 1;
+      else this.rejectBreakdown.insufficient_depth += 1;
+    }
     const row = {
       ts: nowIso(),
       source,
@@ -2593,9 +2607,19 @@ class Detector {
     });
   }
 
+  writeRejectBreakdown() {
+    writeFileAtomic(REJECT_BREAKDOWN_PATH, JSON.stringify({
+      updatedAt: nowIso(),
+      detectorVersion: DETECTOR_VERSION,
+      totalRejects: this.rawBreachRejectCount,
+      breakdown: { ...this.rejectBreakdown },
+    }, null, 2));
+  }
+
   stop() {
     this.stopped = true;
     if (this.reloadTimer) clearInterval(this.reloadTimer);
+    if (this.rejectBreakdownTimer) clearInterval(this.rejectBreakdownTimer);
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
     if (this.tgHeartbeatTimer) clearInterval(this.tgHeartbeatTimer);
     if (this.pollTimer) clearInterval(this.pollTimer);
