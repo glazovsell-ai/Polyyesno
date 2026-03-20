@@ -1,32 +1,32 @@
-# poly-arby
+# polyyesno
 
 Telegram bot skeleton with modular blocks (wallet / run / settings / markets / scan).
 Bottom panel is a persistent Reply Keyboard: **Мойкош / Запуск / Настр**.
 
 ## Install & run (manual)
 ```bash
-cd /root/poly-arby
+cd /root/polyyesno
 npm install
 npm run start
 ```
 
 ## Install as a systemd service (recommended)
-This project ships a unit file in `deploy/poly-arby.service`, but it must be installed into `/etc/systemd/system/`.
+This project ships a unit file in `deploy/polyyesno.service`, but it must be installed into `/etc/systemd/system/`.
 
 ```bash
-cd /root/poly-arby
+cd /root/polyyesno
 bash install_service.sh
 ```
 
 Check:
 ```bash
-systemctl status poly-arby --no-pager
-journalctl -u poly-arby -n 100 --no-pager
+systemctl status polyyesno --no-pager
+journalctl -u polyyesno -n 100 --no-pager
 ```
 
 Remove service:
 ```bash
-cd /root/poly-arby
+cd /root/polyyesno
 bash uninstall_service.sh
 ```
 
