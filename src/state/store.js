@@ -26,6 +26,24 @@ function writeJsonAtomic(filePath, obj) {
 
 function createStore(filePath) {
   let cache = readJson(filePath);
+  let _saveTimer = null;
+
+  function scheduleSave() {
+    if (_saveTimer) return;
+    _saveTimer = setTimeout(() => {
+      _saveTimer = null;
+      writeJsonAtomic(filePath, cache);
+    }, 1000);
+  }
+
+  // Flush pending write on process exit (setTimeout may not fire in time)
+  process.on("exit", () => {
+    if (_saveTimer) {
+      clearTimeout(_saveTimer);
+      _saveTimer = null;
+      writeJsonAtomic(filePath, cache);
+    }
+  });
 
   const get = (key, def = null) => {
     const v = cache[key];
@@ -34,13 +52,13 @@ function createStore(filePath) {
 
   const set = (key, val) => {
     cache[key] = val;
-    writeJsonAtomic(filePath, cache);
+    scheduleSave();
   };
 
   const del = (key) => {
     if (key in cache) {
       delete cache[key];
-      writeJsonAtomic(filePath, cache);
+      scheduleSave();
     }
   };
 
@@ -48,7 +66,7 @@ function createStore(filePath) {
     const prev = get(key, {});
     const next = fn(prev);
     cache[key] = next;
-    writeJsonAtomic(filePath, cache);
+    scheduleSave();
     return next;
   };
 

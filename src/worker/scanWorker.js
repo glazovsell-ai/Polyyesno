@@ -79,10 +79,6 @@ function normalizeScore(m, statsForMarket) {
   return score;
 }
 
-function getSettings() {
-  return null;
-}
-
 function createScanWorker({ store, log, bot }) {
   const feeCache = new Map();
   const errorCounts = new Map();
@@ -95,6 +91,7 @@ function createScanWorker({ store, log, bot }) {
   let warmCursor = 0;
   let coldCursor = 0;
   const pushAvgLatency = makeRollingAvg(20);
+  let tickCount = 0;
 
   function settingsNow() {
     const s = store.get("settings", {});
@@ -567,6 +564,7 @@ function createScanWorker({ store, log, bot }) {
     const intervalMs = Math.max(250, Math.min(60000, settings.scanIntervalMs));
     if (!doOnce && nowMs - lastAt < intervalMs) return;
     lastAt = nowMs;
+    tickCount++;
 
     await refreshAutoUniverseIfDue(nowMs, settings);
 
@@ -605,6 +603,12 @@ function createScanWorker({ store, log, bot }) {
     }
 
     bumpReport(nowMs, { ticks: Number(reportStateNow(nowMs).ticks || 0) + 1 });
+
+    log.debug(`tick #${tickCount} market=${m.name} tier=${picked.tier} markets=${marketsCount}`);
+    if (tickCount % 50 === 0) {
+      const scan = store.get("scan", {});
+      log.info(`heartbeat tick=${tickCount} markets=${marketsCount} hot=${picked.hotCount} warm=${picked.warmCount} cold=${picked.coldCount} avgLatency=${scan.avgLatencyMs || 0}ms`);
+    }
 
     const t0 = Date.now();
 
@@ -757,7 +761,7 @@ function createScanWorker({ store, log, bot }) {
         warmCount: picked.warmCount,
         coldCount: picked.coldCount,
       });
-      log.warn("scanTick error", msg);
+      log.warn(`scanTick error tick=#${tickCount} market=${m.name} tier=${picked.tier} is404=${is404(msg)} msg=${msg}`);
     }
   }
 

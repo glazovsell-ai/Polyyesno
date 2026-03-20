@@ -130,15 +130,27 @@ function walletBlock({ store, log }) {
         name: "pending_setwallet",
         match: ({ kind, text }) => {
           if (kind !== "message") return false;
+          // Let bottom panel buttons pass through to their own handlers
+          if (["Мойкош", "Запуск", "Настр"].includes(text)) return false;
           const p = store.get("pending", null);
           if (!p || p.type !== "setwallet") return false;
+          // Auto-expire after 5 minutes
+          if (Date.now() - Number(p.ts || 0) > 5 * 60 * 1000) {
+            store.del("pending");
+            return false;
+          }
           return true;
         },
         handle: async ({ bot, chatId, text }) => {
+          if (text.toLowerCase() === "отмена") {
+            store.del("pending");
+            await sendWithMenu(bot, chatId, "Ввод адреса отменён.");
+            return;
+          }
           const addr = (text || "").trim();
           const ok = /^0x[a-fA-F0-9]{40}$/.test(addr);
           if (!ok) {
-            await sendWithMenu(bot, chatId, "Неверный адрес. Формат: 0x<40hex>. Отправь ещё раз.");
+            await sendWithMenu(bot, chatId, "Неверный адрес. Формат: 0x<40hex>. Отправь ещё раз или напиши «отмена».");
             return;
           }
           store.set("wallet", { ...(store.get("wallet", {})), address: addr });

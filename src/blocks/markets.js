@@ -293,15 +293,28 @@ function marketsBlock({ store, log }) {
       },
       {
         name: "pending_add",
-        match: ({ kind }) => {
+        match: ({ kind, text }) => {
           if (kind !== "message") return false;
+          // Let bottom panel buttons pass through to their own handlers
+          if (["Мойкош", "Запуск", "Настр"].includes(text)) return false;
           const p = store.get("pending", null);
-          return !!p && p.type === "addMarket";
+          if (!p || p.type !== "addMarket") return false;
+          // Auto-expire after 5 minutes
+          if (Date.now() - Number(p.ts || 0) > 5 * 60 * 1000) {
+            store.del("pending");
+            return false;
+          }
+          return true;
         },
         handle: async ({ bot, chatId, text }) => {
+          if (text.toLowerCase() === "отмена") {
+            store.del("pending");
+            await sendWithMenu(bot, chatId, "Добавление рынка отменено.");
+            return;
+          }
           const parsed = parseAddLine(text);
           if (!parsed) {
-            await sendWithMenu(bot, chatId, "Неверный формат. Нужно: NAME | YES_TOKEN_ID | NO_TOKEN_ID | [EXP]");
+            await sendWithMenu(bot, chatId, "Неверный формат. Нужно: NAME | YES_TOKEN_ID | NO_TOKEN_ID | [EXP]\n\nИли напиши «отмена» для отмены.");
             return;
           }
           const m = {

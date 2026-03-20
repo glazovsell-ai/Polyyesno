@@ -6,7 +6,7 @@ function helpBlock() {
     handlers: [
       {
         name: "start",
-        match: ({ text }) => text === "/start",
+        match: ({ kind, text }) => kind === "message" && text.startsWith("/start"),
         handle: async ({ bot, chatId }) => {
           await sendWithMenu(
             bot,
